@@ -126,14 +126,6 @@ def shingles(text: str, n: int = 5) -> set[str]:
     return {" ".join(words[i:i + n]) for i in range(max(0, len(words) - n + 1))}
 
 
-def find_near_duplicates(pages: list[dict], threshold: float = 0.5) -> dict[str, str]:
-    """Map each duplicate slug -> its canonical slug.
-
-    Two pages are near-duplicates when the Jaccard similarity of their 5-word shingles is
-    >= threshold. The canonical page of a pair is the one whose slug sorts first
-    (so timeline-js-* wins over timeline-react-*). Compare only pages from different sections
-    to keep it fast. Never map a canonical page to something else.
-    """
 def page_notes(page: dict) -> dict:
     """Summary, topics and facts for one documentation page."""
 
@@ -229,6 +221,35 @@ Return only the JSON object required by the system instructions.
     }
 
 # ------------------------------------------------------------------ 3. compile
+_FENCE_RE = re.compile(r"^\s*```(?:markdown|md)?\s*\n(.*?)\n```\s*$", re.DOTALL)
+_LINK_RE = re.compile(r"\[([a-z0-9][a-z0-9._-]*)\]")   # [slug] citations, as COMPILE_SYSTEM asks
+
+
+def _canon(slug: str, alias: dict[str, str]) -> str:
+    seen = set()
+    while slug in alias and slug not in seen:  # theo chuỗi a->b->c, chống vòng lặp
+        seen.add(slug)
+        slug = alias[slug]
+    return slug
+
+
+def _dedupe(facts: list[tuple[str, str]], alias: dict[str, str]) -> list[tuple[str, str]]:
+    out, seen = [], set()
+    for slug, fact in facts:
+        slug, fact = _canon(slug.strip(), alias), " ".join(fact.split())
+        if not slug or not fact:
+            continue
+        key = (slug, fact.casefold())
+        if key not in seen:
+            seen.add(key)
+            out.append((slug, fact))
+    return sorted(out, key=lambda sf: sf[0])  # prompt ổn định -> output ổn định
+
+
+def _fmt(facts: list[tuple[str, str]]) -> str:
+    return "\n".join(f"- [{s}] {f}" for s, f in facts) or "(none)"
+
+
 def compile_topic(topic: str, member_facts: list[tuple[str, str]], related_facts: list[tuple[str, str]],
                   duplicates: list[tuple[str, str]]) -> str:
     """Return the markdown article for one topic (strong tier, COMPILE_SYSTEM).
@@ -236,6 +257,41 @@ def compile_topic(topic: str, member_facts: list[tuple[str, str]], related_facts
     member_facts / related_facts: [(slug, fact)]. Related facts come from pages NOT tagged with this
     topic; they are what lets the compiler notice cross-page conflicts. duplicates: [(dup, canonical)].
     """
+    topic = topic.strip()
+    alias = {d.strip(): c.strip() for d, c in duplicates
+             if d.strip() and c.strip() and d.strip() != c.strip()}
+
+    members = _dedupe(member_facts, alias)
+    member_slugs = {s for s, _ in members}
+    member_keys = {(s, f.casefold()) for s, f in members}
+    related = [(s, f) for s, f in _dedupe(related_facts, alias)
+               if s not in member_slugs and (s, f.casefold()) not in member_keys]
+
+    if not members:
+        return f"# {topic}\n\n_No facts available for this topic yet._\n"
+
+    dup_lines = "\n".join(f"- [{d}] → [{_canon(c, alias)}]" for d, c in sorted(alias.items()))
+    user = (
+        f"# Topic\n{topic}\n\n"
+        f"## Member facts (pages tagged with this topic — the article's content)\n{_fmt(members)}\n\n"
+        f"## Related facts (pages NOT tagged with this topic — use only for context and to detect "
+        f"conflicts with member facts; do not build the article around them)\n{_fmt(related)}\n\n"
+        f"## Duplicate pages (always cite the canonical slug, never the duplicate)\n{dup_lines or '(none)'}\n\n"
+        f"Write the article now. Start with `# {topic}`. Output markdown only."
+    )
+
+    text = (llm.chat(user, system=COMPILE_SYSTEM, tier="strong") or "").strip()
+
+    m = _FENCE_RE.match(text)  # bỏ code fence nếu model bọc cả bài
+    if m:
+        text = m.group(1).strip()
+    if alias:  # ép link về slug gốc dù model quên
+        text = _LINK_RE.sub(lambda mm: f"[{_canon(mm.group(1), alias)}]", text)
+    if not text.lstrip().startswith("# "):
+        text = f"# {topic}\n\n{text}"
+    return text.rstrip() + "\n"
+
+
 def find_near_duplicates(
     pages: list[dict],
     threshold: float = 0.5,
