@@ -56,15 +56,38 @@ class BM25:
         # BM25+ style idf that never goes negative
         self.idf = {t: math.log(1 + (n - f + 0.5) / (f + 0.5)) for t, f in df.items()}
 
+    
     def scores(self, query: list[str]) -> list[float]:
         """BM25 score of every document for the query tokens.
 
         score(D, Q) = sum over q in Q of  idf(q) * tf(q,D) * (k1 + 1)
-                                         / (tf(q,D) + k1 * (1 - b + b * |D| / avgdl))
+                                        / (tf(q,D) + k1 * (1 - b + b * |D| / avgdl))
         Tokens missing from the vocabulary contribute 0.
         """
-        # Part 2 — TODO: implement the BM25 formula above
-        raise NotImplementedError("TODO(Part 2): implement the BM25 formula above")
+        scores = []
+
+        for doc_idx, doc in enumerate(self.docs):
+            score = 0.0
+            doc_len = len(doc)
+
+            for q in query:
+                if q not in self.idf:
+                    continue
+
+                tf = self.tf[doc_idx].get(q, 0)
+                idf = self.idf[q]
+
+                numerator = idf * tf * (self.k1 + 1)
+                denominator = tf + self.k1 * (
+                    1 - self.b + self.b * doc_len / self.avgdl
+                )
+
+                score += numerator / denominator if denominator != 0 else 0.0
+
+            scores.append(score)
+
+        return scores
+
 
     def top(self, query: list[str], k: int) -> list[tuple[int, float]]:
         s = self.scores(query)
@@ -77,9 +100,13 @@ def rrf(rankings: list[list[int]], k: int = 60) -> list[tuple[int, float]]:
 
     Returns [(id, fused_score)] sorted by score, highest first. Rank starts at 1.
     """
-    # Part 2 — TODO: sum 1/(k+rank) over the lists
-    raise NotImplementedError("TODO(Part 2): sum 1/(k+rank) over the lists")
+    fused = {}
 
+    for ranking in rankings:
+        for rank, doc in enumerate(ranking, start=1):
+            fused[doc] = fused.get(doc, 0) + 1 / (k + rank)
+
+    return sorted(fused.items(), key=lambda x: -x[1])
 
 # ------------------------------------------------------------------ embeddings (optional)
 def _embed(texts: list[str]):

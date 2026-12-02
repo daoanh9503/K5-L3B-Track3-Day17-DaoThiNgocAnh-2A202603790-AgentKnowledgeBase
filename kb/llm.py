@@ -174,7 +174,9 @@ def _openai(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str,
     client = OpenAI(base_url=os.getenv("OPENAI_BASE_URL") or None)
     resp = client.chat.completions.create(
         # Newer OpenAI models take max_completion_tokens and reject a custom temperature.
-        model=model, max_completion_tokens=max_tokens,
+        # Reasoning models (gpt-5*, o*) spend hidden reasoning tokens from the same budget, so apply
+        # the same floor as the Anthropic/Bedrock paths or short budgets come back as empty answers.
+        model=model, max_completion_tokens=max(max_tokens, THINKING_FLOOR),
         messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}])
     u = resp.usage
     return resp.choices[0].message.content or "", u.prompt_tokens, u.completion_tokens

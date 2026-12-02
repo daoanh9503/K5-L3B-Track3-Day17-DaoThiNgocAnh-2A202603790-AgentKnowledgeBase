@@ -82,12 +82,31 @@ NOTES_FILE = config.OUT / "page_notes.json"
 
 
 # ------------------------------------------------------------------- 1. enrich
-def page_notes(page: dict) -> dict:
-    """Summary, topics (filtered to TOPICS, default ['examples'] for example pages else
-    ['getting-started']) and facts (list of str) for one page. Use the fast tier.
-    Send the page as 'Title / slug / section / markdown (first ~6000 chars)' plus the topic list."""
-    # Part 4 — TODO: prompt the fast model with NOTES_SYSTEM, parse JSON, validate topics
-    raise NotImplementedError("TODO(Part 4): prompt the fast model with NOTES_SYSTEM, parse JSON, validate topics")
+def _parse_json_response(response) -> dict:
+    """Parse a JSON object returned by the LLM."""
+
+    if not isinstance(response, str):
+        response = getattr(response, "text", str(response))
+
+    response = response.strip()
+
+    # Remove Markdown code fences
+    response = re.sub(
+        r"^```(?:json)?\s*",
+        "",
+        response,
+        flags=re.IGNORECASE,
+    )
+    response = re.sub(r"\s*```$", "", response)
+
+    # Extract JSON object
+    start = response.find("{")
+    end = response.rfind("}")
+
+    if start == -1 or end == -1 or end < start:
+        raise ValueError("No valid JSON object found in LLM response.")
+
+    return json.loads(response[start:end + 1])
 
 
 def enrich(pages: list[dict]) -> dict[str, dict]:
@@ -115,9 +134,99 @@ def find_near_duplicates(pages: list[dict], threshold: float = 0.5) -> dict[str,
     (so timeline-js-* wins over timeline-react-*). Compare only pages from different sections
     to keep it fast. Never map a canonical page to something else.
     """
-    # Part 4 — TODO: pairwise Jaccard on shingles across sections
-    raise NotImplementedError("TODO(Part 4): pairwise Jaccard on shingles across sections")
+def page_notes(page: dict) -> dict:
+    """Summary, topics and facts for one documentation page."""
 
+    # Build the page information
+    prompt = f"""
+Index the following Graph Nexus SDK documentation page.
+
+Page title:
+{page["title"]}
+
+Page slug:
+{page["slug"]}
+
+Page section:
+{page.get("section", "unknown")}
+
+Documentation markdown:
+{page.get("markdown", "")[:6000]}
+
+Allowed topic IDs:
+{json.dumps(TOPICS, ensure_ascii=False, indent=2)}
+
+Instructions:
+1. Write a one-sentence summary with at most 30 words.
+2. Select between 1 and 3 topic IDs from the allowed topic list.
+3. Extract at most 10 atomic facts.
+4. Every fact must be self-contained and explicitly name its subject.
+5. Preserve exact API names, option names, defaults, version numbers,
+   limitations and requirements.
+6. Do not invent information that is not present in the documentation.
+
+Return only the JSON object required by the system instructions.
+"""
+
+    # Call the fast model
+    response = llm.chat(
+        prompt,
+        system=NOTES_SYSTEM,
+        tier="fast",
+    )
+
+    # Parse model response
+    try:
+        result = _parse_json_response(response)
+    except (ValueError, json.JSONDecodeError, TypeError):
+        result = {}
+
+    # Validate summary
+    summary = str(result.get("summary", "")).strip()
+
+    if not summary:
+        summary = f"Documentation page about {page['title']}."
+
+    # Validate topics against the closed vocabulary
+    raw_topics = result.get("topics", [])
+
+    if not isinstance(raw_topics, list):
+        raw_topics = []
+
+    topics = list(dict.fromkeys(
+        str(topic).strip()
+        for topic in raw_topics
+        if isinstance(topic, str) and topic.strip() in TOPICS
+    ))[:3]
+
+    # Default topic if the model returns no valid topic
+    if not topics:
+        page_hint = (
+            page.get("section", "") + " " + page.get("slug", "")
+        ).lower()
+
+        if "example" in page_hint or "demo" in page_hint:
+            topics = ["examples"]
+        else:
+            topics = ["getting-started"]
+
+    # Validate facts
+    raw_facts = result.get("facts", [])
+
+    if not isinstance(raw_facts, list):
+        raw_facts = []
+
+    facts = list(dict.fromkeys(
+        str(fact).strip()
+        for fact in raw_facts
+        if isinstance(fact, str) and fact.strip()
+    ))[:10]
+
+    return {
+        "summary": summary,
+        "topics": topics,
+        "facts": facts,
+    }
 
 # ------------------------------------------------------------------ 3. compile
 def compile_topic(topic: str, member_facts: list[tuple[str, str]], related_facts: list[tuple[str, str]],
@@ -127,9 +236,71 @@ def compile_topic(topic: str, member_facts: list[tuple[str, str]], related_facts
     member_facts / related_facts: [(slug, fact)]. Related facts come from pages NOT tagged with this
     topic; they are what lets the compiler notice cross-page conflicts. duplicates: [(dup, canonical)].
     """
-    # Part 4 — TODO: format the facts by source, call the strong model
-    raise NotImplementedError("TODO(Part 4): format the facts by source, call the strong model")
+def find_near_duplicates(
+    pages: list[dict],
+    threshold: float = 0.5,
+) -> dict[str, str]:
+    """Map each duplicate slug -> its canonical slug.
 
+    Two pages are near-duplicates when the Jaccard similarity of their
+    5-word shingles is >= threshold.
+
+    Compare only pages from different sections.
+    The lexicographically first slug is the canonical page.
+    """
+
+    # Sort pages by slug to make canonical selection deterministic
+    sorted_pages = sorted(pages, key=lambda p: p["slug"])
+
+    # Precompute shingles for every page
+    page_shingles = {
+        page["slug"]: shingles(page.get("markdown", ""))
+        for page in sorted_pages
+    }
+
+    duplicates = {}
+
+    # Compare pairs of pages
+    for i, page_a in enumerate(sorted_pages):
+        slug_a = page_a["slug"]
+        section_a = page_a.get("section")
+
+        shingles_a = page_shingles[slug_a]
+
+        if not shingles_a:
+            continue
+
+        for page_b in sorted_pages[i + 1:]:
+            slug_b = page_b["slug"]
+            section_b = page_b.get("section")
+
+            # Only compare pages from different sections
+            if section_a == section_b:
+                continue
+
+            shingles_b = page_shingles[slug_b]
+
+            if not shingles_b:
+                continue
+
+            # Jaccard similarity
+            intersection = len(shingles_a & shingles_b)
+            union = len(shingles_a | shingles_b)
+
+            if union == 0:
+                continue
+
+            similarity = intersection / union
+
+            if similarity >= threshold:
+                # Always resolve to the earliest canonical slug
+                canonical = duplicates.get(slug_a, slug_a)
+
+                # Do not map a page to itself
+                if slug_b != canonical:
+                    duplicates[slug_b] = canonical
+
+    return duplicates
 
 def build(limit: int | None = None) -> dict:
     pages = load_pages()[:limit] if limit else load_pages()

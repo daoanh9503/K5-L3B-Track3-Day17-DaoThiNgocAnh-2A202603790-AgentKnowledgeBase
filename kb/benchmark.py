@@ -43,8 +43,16 @@ def load_questions() -> list[dict]:
 def page_recall(pages: list[str], gold: list[str]) -> float | None:
     """Fraction of gold pages that appear in `pages`. None when there are no gold pages
     (unanswerable questions), so they do not distort the average."""
-    # Part 7 — TODO: recall over gold pages, None for empty gold
-    raise NotImplementedError("TODO(Part 7): recall over gold pages, None for empty gold")
+
+    # No gold pages -> unanswerable question
+    if not gold:
+        return None
+
+    # Calculate the fraction of gold pages retrieved
+    retrieved = set(pages)
+    relevant = set(gold)
+
+    return len(retrieved & relevant) / len(relevant)
 
 
 JUDGE_SYSTEM = """You grade answers about a software SDK against a reference answer.
@@ -64,9 +72,59 @@ def judge(q: dict, answer: str) -> dict:
     """LLM-as-judge on the strong tier. Returns {"score": float in {0, 0.5, 1}, "reason": str}.
     Shortcut without an LLM call: for an unanswerable question, an answer containing ABSTAIN
     scores 1. Clamp anything unexpected to the nearest allowed value."""
-    # Part 7 — TODO: abstention shortcut, prompt, parse, clamp
-    raise NotImplementedError("TODO(Part 7): abstention shortcut, prompt, parse, clamp")
 
+    # 1. Shortcut: unanswerable question + answer contains ABSTAIN
+    if q["type"] == "unanswerable" and ABSTAIN in answer.lower():
+        return {
+            "score": 1.0,
+            "reason": "The answer correctly abstains because the documentation does not cover the question."
+        }
+
+    # 2. Build the prompt
+    prompt = f"""
+Question:
+{q["question"]}
+
+Reference answer:
+{q["expected"]}
+
+Candidate answer:
+{answer}
+
+Evaluate the candidate answer against the reference answer.
+Return only one valid JSON object with these keys:
+- score: 0, 0.5, or 1
+- reason: one concise sentence
+"""
+
+    # 3. Call the LLM using the strong tier
+    response = llm.chat(
+        prompt,
+        system=JUDGE_SYSTEM,
+        tier="strong"
+    )
+
+    # 4. Parse the LLM response
+    try:
+        result = llm.parse_json(response, default={})
+
+        score = float(result.get("score", 0))
+        reason = str(result.get("reason", "No reason provided."))
+
+    except (json.JSONDecodeError, AttributeError, TypeError, ValueError):
+        return {
+            "score": 0.0,
+            "reason": "Could not parse the judge response."
+        }
+
+    # 5. Clamp score to the nearest allowed value
+    allowed_scores = [0.0, 0.5, 1.0]
+    score = min(allowed_scores, key=lambda x: abs(x - score))
+
+    return {
+        "score": score,
+        "reason": reason
+    }
 
 # --------------------------------------------------------------------------- run
 def run_one(system: str, fn, q: dict) -> dict:
